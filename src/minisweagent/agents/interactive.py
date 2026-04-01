@@ -99,16 +99,19 @@ class InteractiveAgent(DefaultAgent):
         # Override to handle user confirmation and confirm_exit, with try/finally to preserve partial outputs
         actions = message.get("extra", {}).get("actions", [])
         commands = [action["command"] for action in actions]
+        observation_message = message
         outputs = []
         try:
             self._ask_confirmation_or_interrupt(commands)
             for action in actions:
-                outputs.append(self.env.execute(action))
-        except Submitted as e:
-            self._check_for_new_task_or_submit(e)
+                try:
+                    outputs.append(self.env.execute(action))
+                except Submitted as e:
+                    observation_message = self._truncate_observation_actions(message, len(outputs))
+                    self._check_for_new_task_or_submit(e)
         finally:
             result = self.add_messages(
-                *self.model.format_observation_messages(message, outputs, self.get_template_vars())
+                *self.model.format_observation_messages(observation_message, outputs, self.get_template_vars())
             )
         return result
 

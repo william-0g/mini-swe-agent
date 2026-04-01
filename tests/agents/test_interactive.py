@@ -48,6 +48,17 @@ def get_text(msg: dict) -> str:
     return ""
 
 
+def is_observation_message(msg: dict) -> bool:
+    """Check if message is an observation message."""
+    if msg.get("type") == "function_call_output":
+        return True
+    if msg.get("role") == "tool":
+        return True
+    if msg.get("role") == "user" and "returncode" in get_text(msg):
+        return True
+    return False
+
+
 # --- Model factory functions ---
 
 
@@ -145,9 +156,11 @@ def test_successful_completion_with_confirmation(model_factory):
         )
 
         info = agent.run("Test completion with confirmation")
+        observation_messages = [msg for msg in agent.messages if is_observation_message(msg)]
         assert info["exit_status"] == "Submitted"
         assert info["submission"] == "completed\n"
         assert agent.n_calls == 1
+        assert observation_messages == []
 
 
 def test_action_rejection_and_recovery(model_factory):

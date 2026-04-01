@@ -11,7 +11,7 @@ from jinja2 import StrictUndefined, Template
 from pydantic import BaseModel
 
 from minisweagent import Environment, Model, __version__
-from minisweagent.exceptions import InterruptAgentFlow, LimitsExceeded
+from minisweagent.exceptions import InterruptAgentFlow, LimitsExceeded, Submitted
 from minisweagent.utils.serialize import recursive_merge
 
 
@@ -118,8 +118,25 @@ class DefaultAgent:
 
     def execute_actions(self, message: dict) -> list[dict]:
         """Execute actions in message, add observation messages, return them."""
-        outputs = [self.env.execute(action) for action in message.get("extra", {}).get("actions", [])]
-        return self.add_messages(*self.model.format_observation_messages(message, outputs, self.get_template_vars()))
+        observation_message = message
+        outputs = []
+        try:
+            for action in message.get("extra", {}).get("actions", []):
+                try:
+                    outputs.append(self.env.execute(action))
+                except Submitted:
+                    observation_message = self._truncate_observation_actions(message, len(outputs))
+                    raise
+        finally:
+            result = self.add_messages(
+                *self.model.format_observation_messages(observation_message, outputs, self.get_template_vars())
+            )
+        return result
+
+    def _truncate_observation_actions(self, message: dict, n_actions: int) -> dict:
+        """Trim actions used for observation formatting to the executed subset."""
+        extra = {**message.get("extra", {}), "actions": message.get("extra", {}).get("actions", [])[:n_actions]}
+        return {**message, "extra": extra}
 
     def serialize(self, *extra_dicts) -> dict:
         """Serialize agent state to a json-compatible nested dictionary for saving."""

@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from minisweagent.environments.docker import DockerEnvironment, DockerEnvironmentConfig
+from minisweagent.exceptions import EnvironmentStopped
 
 
 def is_docker_available():
@@ -51,6 +52,36 @@ def test_docker_environment_config_defaults(executable):
     assert config.forward_env == []
     assert config.timeout == 30
     assert config.executable == executable
+
+
+def test_docker_environment_execute_raises_when_container_has_stopped():
+    """Test that a dead Docker container becomes a terminal environment stop."""
+    with patch.object(DockerEnvironment, "_start_container", return_value=None):
+        env = DockerEnvironment(image="python:3.11", executable="docker")
+    env.container_id = "container-123"
+
+    exec_result = subprocess.CompletedProcess(
+        ["docker", "exec", "-w", "/", "container-123", "bash", "-lc", "echo hi"],
+        125,
+        stdout="Error response from daemon: container container-123 is not running\n",
+    )
+    inspect_result = subprocess.CompletedProcess(
+        ["docker", "inspect", "-f", "{{.State.Running}}", "container-123"],
+        1,
+        stdout="",
+        stderr="Error: No such object: container-123\n",
+    )
+
+    with patch("subprocess.run", side_effect=[exec_result, inspect_result]):
+        with pytest.raises(EnvironmentStopped) as exc_info:
+            env.execute({"command": "echo hi"})
+
+    msg = exc_info.value.messages[0]
+    assert msg["role"] == "exit"
+    assert msg["extra"]["exit_status"] == "EnvironmentStopped"
+    assert msg["extra"]["container_id"] == "container-123"
+    assert msg["extra"]["container_timeout"] == "2h"
+    assert "no longer running" in msg["content"]
 
 
 @pytest.mark.slow

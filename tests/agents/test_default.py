@@ -1,3 +1,4 @@
+import platform
 from pathlib import Path
 
 import pytest
@@ -5,6 +6,7 @@ import yaml
 
 from minisweagent.agents.default import DefaultAgent
 from minisweagent.environments.local import LocalEnvironment
+from minisweagent.exceptions import EnvironmentStopped
 from minisweagent.models.test_models import (
     DeterministicModel,
     DeterministicResponseAPIToolcallModel,
@@ -149,6 +151,30 @@ def test_successful_completion(model_factory):
     assert agent.n_calls == 2
 
 
+def test_submission_does_not_add_synthetic_observation(model_factory):
+    """Test successful submission does not create a fake tool result."""
+    factory, config = model_factory
+    agent = DefaultAgent(
+        model=factory(
+            [
+                (
+                    "Now finishing",
+                    [{"command": "echo 'COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT'\necho 'Task completed successfully'"}],
+                ),
+            ]
+        ),
+        env=LocalEnvironment(),
+        **config,
+    )
+
+    info = agent.run("Finish immediately")
+    observation_messages = [msg for msg in agent.messages if is_observation_message(msg)]
+
+    assert info["exit_status"] == "Submitted"
+    assert info["submission"] == "Task completed successfully\n"
+    assert observation_messages == []
+
+
 def test_step_limit_enforcement(model_factory):
     """Test agent stops when step limit is reached."""
     factory, config = model_factory
@@ -225,6 +251,93 @@ def test_timeout_captures_partial_output(model_factory):
     timed_out = [msg for msg in agent.messages if "timed out" in get_observation_text(msg)]
     assert len(timed_out) == 1
     assert expected_output in get_observation_text(timed_out[0])
+
+
+def test_environment_stopped_closes_task(model_factory):
+    """Test agent exits cleanly when the environment is no longer available."""
+    factory, config = model_factory
+
+    class StoppedEnvironment:
+        def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict:
+            raise EnvironmentStopped(
+                {
+                    "role": "exit",
+                    "content": "Docker container is no longer running.",
+                    "extra": {"exit_status": "EnvironmentStopped", "submission": ""},
+                }
+            )
+
+        def get_template_vars(self, **kwargs) -> dict:
+            return platform.uname()._asdict() | kwargs
+
+        def serialize(self) -> dict:
+            return {}
+
+    agent = DefaultAgent(
+        model=factory([("Try a command", [{"command": "echo 'hello world'"}])]),
+        env=StoppedEnvironment(),
+        **config,
+    )
+
+    info = agent.run("Test environment stopped handling")
+    assert info["exit_status"] == "EnvironmentStopped"
+    assert info["submission"] == ""
+    assert agent.n_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("factory", "config_fixture"),
+    [
+        (make_tc_model, "toolcall_config"),
+        (make_response_api_model, "toolcall_config"),
+    ],
+)
+def test_environment_stopped_preserves_partial_outputs(request, factory, config_fixture):
+    """Test partial outputs are preserved when a later tool call stops the environment."""
+    config = request.getfixturevalue(config_fixture)
+
+    class FlakyEnvironment:
+        def __init__(self):
+            self.calls = 0
+
+        def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict:
+            self.calls += 1
+            if self.calls == 1:
+                return {"output": "first command succeeded\n", "returncode": 0, "exception_info": ""}
+            raise EnvironmentStopped(
+                {
+                    "role": "exit",
+                    "content": "Docker container is no longer running.",
+                    "extra": {"exit_status": "EnvironmentStopped", "submission": ""},
+                }
+            )
+
+        def get_template_vars(self, **kwargs) -> dict:
+            return platform.uname()._asdict() | kwargs
+
+        def serialize(self) -> dict:
+            return {}
+
+    agent = DefaultAgent(
+        model=factory(
+            [
+                (
+                    "Run two commands",
+                    [{"command": "echo first"}, {"command": "echo second"}],
+                )
+            ]
+        ),
+        env=FlakyEnvironment(),
+        **config,
+    )
+
+    info = agent.run("Test partial output preservation")
+    observation_messages = [msg for msg in agent.messages if is_observation_message(msg)]
+
+    assert info["exit_status"] == "EnvironmentStopped"
+    assert len(observation_messages) == 2
+    assert "first command succeeded" in get_observation_text(observation_messages[0])
+    assert "action was not executed" in get_observation_text(observation_messages[1])
 
 
 def test_multiple_steps_before_completion(model_factory):

@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from minisweagent.exceptions import Submitted
+from minisweagent.exceptions import EnvironmentStopped, Submitted
 from minisweagent.utils.serialize import recursive_merge
 
 
@@ -98,6 +98,24 @@ class DockerEnvironment:
         self.logger.info(f"Started container {container_name} with ID {result.stdout.strip()}")
         self.container_id = result.stdout.strip()
 
+    def _is_container_running(self) -> bool | None:
+        """Return whether the container is still running, or None if the state cannot be determined."""
+        assert self.container_id, "Container not started"
+        try:
+            result = subprocess.run(
+                [self.config.executable, "inspect", "-f", "{{.State.Running}}", self.container_id],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except Exception:
+            return None
+        if result.returncode != 0:
+            return False
+        return result.stdout.strip() == "true"
+
     def execute(self, action: dict, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
         """Execute a command in the Docker container and return the result as a dict."""
         command = action.get("command", "")
@@ -135,6 +153,7 @@ class DockerEnvironment:
                 "extra": {"exception_type": type(e).__name__, "exception": str(e)},
             }
         self._check_finished(output)
+        self._check_container_stopped(output)
         return output
 
     def _check_finished(self, output: dict):
@@ -149,6 +168,33 @@ class DockerEnvironment:
                     "extra": {"exit_status": "Submitted", "submission": submission},
                 }
             )
+
+    def _check_container_stopped(self, output: dict):
+        """Raise EnvironmentStopped if the container vanished after a failed command."""
+        if output.get("returncode", 0) == 0:
+            return
+        if self._is_container_running() is not False:
+            return
+
+        details = output.get("output", "").strip()
+        message = (
+            f"Docker container {self.container_id} is no longer running. "
+            f"It may have exited or been removed after `container_timeout={self.config.container_timeout}` elapsed."
+        )
+        if details:
+            message = f"{message}\n\nLast Docker output:\n{details}"
+        raise EnvironmentStopped(
+            {
+                "role": "exit",
+                "content": message,
+                "extra": {
+                    "exit_status": "EnvironmentStopped",
+                    "submission": "",
+                    "container_id": self.container_id,
+                    "container_timeout": self.config.container_timeout,
+                },
+            }
+        )
 
     def cleanup(self):
         """Stop and remove the Docker container."""

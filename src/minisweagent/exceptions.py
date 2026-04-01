@@ -18,5 +18,9 @@ class UserInterruption(InterruptAgentFlow):
     """Raised when the user interrupts the agent."""
 
 
+class EnvironmentStopped(InterruptAgentFlow):
+    """Raised when the execution environment is no longer available."""
+
+
 class FormatError(InterruptAgentFlow):
     """Raised when the LM's output is not in the expected format."""
